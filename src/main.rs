@@ -8,7 +8,7 @@ use std::time::Duration;
 use voxsh::audio;
 use voxsh::cli::{Cli, Commands, ListenMode};
 use voxsh::config;
-use voxsh::context::{self, RepoContext};
+use voxsh::context::{self, RepoContext, ScanOptions};
 use voxsh::daemon;
 use voxsh::model;
 use voxsh::safety;
@@ -45,6 +45,8 @@ fn run() -> Result<()> {
             model,
             device,
             input_wav,
+            beep,
+            adaptive_window: adaptive_window_flag,
             verbose,
         } => {
             let effective_mode = mode.unwrap_or(cfg.shell.default_mode);
@@ -61,18 +63,19 @@ fn run() -> Result<()> {
                 );
             }
 
-            // 1. Fast repo context scan (<20ms)
-            let repo_ctx = if !no_context && cfg.context.enabled {
-                std::env::current_dir()
-                    .ok()
-                    .map(|cwd| RepoContext::scan(&cwd))
+            // 1. Spawn repo context scan concurrently with audio capture/loading -> ~0ms perceived latency
+            let ctx_handle = if !no_context && cfg.context.enabled {
+                let cwd = std::env::current_dir().ok();
+                let opts = ScanOptions {
+                    extract_symbols: cfg.context.extract_symbols,
+                    custom_vocab: cfg.context.custom_vocab.clone(),
+                };
+                cwd.map(|dir| {
+                    std::thread::spawn(move || RepoContext::scan_with_options(&dir, &opts))
+                })
             } else {
                 None
             };
-            let initial_prompt = repo_ctx
-                .as_ref()
-                .map(|c| c.build_initial_prompt(cfg.context.max_prompt_chars))
-                .filter(|p| !p.is_empty());
 
             // 2. Capture microphone audio or load WAV file
             let samples_16k = if let Some(wav_path) = input_wav {
@@ -80,8 +83,13 @@ fn run() -> Result<()> {
                 let _ = io::stderr().flush();
                 audio::load_wav_mono_16k(&wav_path)?
             } else {
-                let capture =
-                    audio::capture_audio(&cfg.audio, &cfg.vad, device.as_deref(), max_seconds)?;
+                let capture = audio::capture_audio(
+                    &cfg.audio,
+                    &cfg.vad,
+                    device.as_deref(),
+                    max_seconds,
+                    beep,
+                )?;
                 if capture.samples_16k.is_empty() {
                     clear_stderr_line();
                     eprintln!("[voxsh] no speech captured ({}).", capture.stop_reason);
@@ -89,6 +97,12 @@ fn run() -> Result<()> {
                 }
                 capture.samples_16k
             };
+
+            let repo_ctx = ctx_handle.and_then(|h| h.join().ok());
+            let initial_prompt = repo_ctx
+                .as_ref()
+                .map(|c| c.build_initial_prompt(cfg.context.max_prompt_chars))
+                .filter(|p| !p.is_empty());
 
             // 3. Local Whisper STT inference (100% offline — prefer warm loopback daemon if active)
             eprint!(
@@ -98,17 +112,32 @@ fn run() -> Result<()> {
             );
             let _ = io::stderr().flush();
 
-            let result = if let Some(daemon_res) = daemon::try_transcribe_via_daemon(
-                spec.alias,
-                &samples_16k,
-                initial_prompt.as_deref(),
-            ) {
-                daemon_res
+            let adaptive_window = cfg.model.adaptive_window || adaptive_window_flag;
+            let result = if !adaptive_window_flag {
+                if let Some(daemon_res) = daemon::try_transcribe_via_daemon(
+                    spec.alias,
+                    &samples_16k,
+                    initial_prompt.as_deref(),
+                ) {
+                    daemon_res
+                } else {
+                    if cfg.daemon.auto_start {
+                        daemon::trigger_auto_start_async(spec.alias, cfg.daemon.idle_secs);
+                    }
+                    let mut engine = CandleWhisperEngine::load(
+                        &model_paths,
+                        &cfg.model.language,
+                        cfg.model.threads,
+                        adaptive_window,
+                    )?;
+                    engine.transcribe(&samples_16k, initial_prompt.as_deref())?
+                }
             } else {
                 let mut engine = CandleWhisperEngine::load(
                     &model_paths,
                     &cfg.model.language,
                     cfg.model.threads,
+                    true,
                 )?;
                 engine.transcribe(&samples_16k, initial_prompt.as_deref())?
             };
@@ -116,9 +145,15 @@ fn run() -> Result<()> {
 
             if verbose {
                 let scan_ms = repo_ctx.as_ref().map(|c| c.scan_ms).unwrap_or(0);
+                let sym_count = repo_ctx.as_ref().map(|c| c.symbols.len()).unwrap_or(0);
                 eprintln!(
-                    "[voxsh] stats: model={} | backend={} | inference={}ms | context_scan={}ms",
-                    spec.alias, result.backend, result.inference_ms, scan_ms
+                    "[voxsh] stats: model={} | backend={} | adaptive_win={} | inference={}ms | context_scan={}ms | symbols={}",
+                    spec.alias,
+                    result.backend,
+                    adaptive_window,
+                    result.inference_ms,
+                    scan_ms,
+                    sym_count
                 );
             }
 
@@ -130,7 +165,7 @@ fn run() -> Result<()> {
                 return Ok(());
             }
 
-            // 4. Post-process: filler removal + repo-aware fuzzy token snapping
+            // 4. Post-process: filler removal + homophones + spoken symbol/repo token snapping
             let cleaned = context::post_process_transcript(
                 &result.text,
                 repo_ctx.as_ref(),
@@ -163,6 +198,7 @@ fn run() -> Result<()> {
 
         Commands::Daemon {
             model,
+            background,
             stop,
             status,
             idle_secs,
@@ -189,18 +225,54 @@ fn run() -> Result<()> {
                 }
                 return Ok(());
             }
-            daemon::run_daemon(&cfg, model.as_deref(), idle_secs)
+
+            let alias = model.as_deref().unwrap_or(&cfg.model.name);
+            let spec = model::find_model(alias)?;
+            let paths = model::resolve_model_paths(spec)?;
+            if !paths.exists_all() {
+                bail!(
+                    "local model '{}' is not installed (expected in {}). Run `voxsh init --model {}` first.",
+                    spec.alias,
+                    paths.dir.display(),
+                    spec.alias
+                );
+            }
+
+            if background {
+                let effective_idle = idle_secs.or(Some(cfg.daemon.idle_secs));
+                let st = daemon::spawn_background_daemon(spec.alias, effective_idle, 25)?;
+                eprintln!(
+                    "[voxsh daemon] started in background (pid={}, loopback=127.0.0.1:{}, model={}, backend={})",
+                    st.pid, st.port, st.model, st.backend
+                );
+                return Ok(());
+            }
+
+            daemon::run_daemon(&cfg, Some(spec.alias), idle_secs)
         }
 
-        Commands::Hook { shell, key, mode } => {
+        Commands::Hook {
+            shell,
+            key,
+            mode,
+            dual,
+            shell_key,
+        } => {
             let chord = key.as_deref().unwrap_or(&cfg.shell.hotkey);
-            let effective_mode = mode.unwrap_or(cfg.shell.default_mode);
-            let script = shell::generate_hook(shell, chord, effective_mode);
+            let script = if dual || shell_key.is_some() {
+                let s_chord = shell_key.as_deref().unwrap_or(&cfg.shell.shell_hotkey);
+                shell::generate_dual_hook(shell, chord, s_chord)
+            } else {
+                let effective_mode = mode.unwrap_or(cfg.shell.default_mode);
+                shell::generate_hook(shell, chord, effective_mode)
+            };
             print!("{script}");
             Ok(())
         }
 
-        Commands::Doctor => run_doctor(&cfg, &cfg_path, cfg_exists),
+        Commands::Doctor { mic_test, seconds } => {
+            run_doctor(&cfg, &cfg_path, cfg_exists, mic_test, seconds)
+        }
 
         Commands::Config { init, path, reset } => {
             if path {
@@ -232,7 +304,13 @@ fn run() -> Result<()> {
     }
 }
 
-fn run_doctor(cfg: &config::Config, cfg_path: &Path, cfg_exists: bool) -> Result<()> {
+fn run_doctor(
+    cfg: &config::Config,
+    cfg_path: &Path,
+    cfg_exists: bool,
+    mic_test: bool,
+    seconds: u64,
+) -> Result<()> {
     println!("voxsh doctor (v{})", env!("CARGO_PKG_VERSION"));
     println!("============================================================");
     println!(
@@ -267,18 +345,42 @@ fn run_doctor(cfg: &config::Config, cfg_path: &Path, cfg_exists: bool) -> Result
         Err(err) => println!("  [fail] Could not enumerate audio devices: {err}"),
     }
 
+    if mic_test {
+        println!("\n  Running live microphone calibration ({seconds}s — speak normally or stay quiet for noise floor)...");
+        match audio::calibrate_microphone(cfg.audio.device.as_deref(), seconds) {
+            Ok(cal) => {
+                println!(
+                    "  [ok] Device: {} ({} Hz, {} ch, captured {:.2}s)",
+                    cal.device_name, cal.sample_rate, cal.channels, cal.duration_secs
+                );
+                println!(
+                    "  [ok] RMS avg={:.4} | peak={:.4} | max Silero speech prob={:.2} ({}/{} speech frames)",
+                    cal.avg_rms, cal.peak_rms, cal.max_vad_prob, cal.speech_frames, cal.total_frames
+                );
+                println!(
+                    "  [tip] Recommended [vad] min_rms = {:.4} (current: {:.4})",
+                    cal.recommended_min_rms, cfg.vad.min_rms
+                );
+            }
+            Err(err) => println!("  [fail] Microphone calibration failed: {err}"),
+        }
+    }
+
     // 2. Silero VAD v5
     println!("\n[2/5] Voice Activity Detection (Silero VAD v5)");
     match audio::check_vad_ready() {
         Ok(()) => println!(
-            "  [ok] Bundled pure-Rust Silero VAD v5 ready (threshold={:.2}, silence={}ms)",
-            cfg.vad.threshold, cfg.vad.silence_ms
+            "  [ok] Bundled pure-Rust Silero VAD v5 ready (threshold={:.2}, silence={}ms, min_rms={:.4})",
+            cfg.vad.threshold, cfg.vad.silence_ms, cfg.vad.min_rms
         ),
         Err(err) => println!("  [fail] {err}"),
     }
 
     // 3. Downloaded Local Models
-    println!("\n[3/5] Local STT Models (default: {})", cfg.model.name);
+    println!(
+        "\n[3/5] Local STT Models (default: {}, adaptive_window={})",
+        cfg.model.name, cfg.model.adaptive_window
+    );
     let statuses = model::inspect_installed_models()?;
     let mut any_installed = false;
     for (spec, paths, installed) in statuses {
@@ -342,7 +444,7 @@ fn run_doctor(cfg: &config::Config, cfg_path: &Path, cfg_exists: bool) -> Result
     }
 
     // 5. Optional Local LLM & Shell Integration
-    println!("\n[5/5] Shell Integration & Local LLM (shell mode)");
+    println!("\n[5/5] Shell Integration, Warm Daemon & Local LLM (shell mode)");
     match cfg.llm.endpoint.as_deref() {
         Some(ep) if !ep.trim().is_empty() => {
             let status = probe_endpoint(ep);
@@ -357,7 +459,9 @@ fn run_doctor(cfg: &config::Config, cfg_path: &Path, cfg_exists: bool) -> Result
 
     let hooks = detect_shell_hooks();
     if hooks.is_empty() {
-        println!("  Shell hooks      : none detected (run `voxsh hook powershell|zsh|bash|fish`)");
+        println!(
+            "  Shell hooks      : none detected (run `voxsh hook powershell|zsh|bash|fish --dual`)"
+        );
     } else {
         for h in hooks {
             println!("  Shell hook       : [ok] found in {h}");
@@ -370,17 +474,23 @@ fn run_doctor(cfg: &config::Config, cfg_path: &Path, cfg_exists: bool) -> Result
             st.pid, st.model, st.port
         ),
         None => println!(
-            "  Warm daemon      : not running (optional: run `voxsh daemon` for zero-reload latency)"
+            "  Warm daemon      : not running (auto_start={}, run `voxsh daemon --background`)",
+            cfg.daemon.auto_start
         ),
     }
 
     // Quick repo context smoke check
     if let Ok(cwd) = std::env::current_dir() {
-        let ctx = RepoContext::scan(&cwd);
+        let opts = ScanOptions {
+            extract_symbols: cfg.context.extract_symbols,
+            custom_vocab: cfg.context.custom_vocab.clone(),
+        };
+        let ctx = RepoContext::scan_with_options(&cwd, &opts);
         println!(
-            "\nRepo Context (cwd): branch={}, files={}, stack=[{}] ({} ms)",
+            "\nRepo Context (cwd): branch={}, files={}, symbols={}, stack=[{}] ({} ms)",
             ctx.branch.as_deref().unwrap_or("none"),
             ctx.project_files.len(),
+            ctx.symbols.len(),
             ctx.stack_keywords
                 .iter()
                 .take(6)
@@ -395,7 +505,6 @@ fn run_doctor(cfg: &config::Config, cfg_path: &Path, cfg_exists: bool) -> Result
 }
 
 fn probe_endpoint(endpoint: &str) -> &'static str {
-    // Check base URL reachability with a short 2s timeout
     let base = endpoint
         .split("/v1/")
         .next()

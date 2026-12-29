@@ -1,5 +1,5 @@
 use regex::Regex;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -7,7 +7,23 @@ use std::sync::OnceLock;
 use std::time::Instant;
 use strsim::jaro_winkler;
 
-/// Lightweight repository metadata scanned from `cwd` in <20ms.
+/// Options controlling repository context scanning.
+#[derive(Debug, Clone)]
+pub struct ScanOptions {
+    pub extract_symbols: bool,
+    pub custom_vocab: Vec<String>,
+}
+
+impl Default for ScanOptions {
+    fn default() -> Self {
+        Self {
+            extract_symbols: true,
+            custom_vocab: Vec::new(),
+        }
+    }
+}
+
+/// Lightweight repository metadata scanned from `cwd`.
 #[derive(Debug, Clone, Default)]
 pub struct RepoContext {
     pub repo_name: Option<String>,
@@ -15,13 +31,21 @@ pub struct RepoContext {
     pub modified_files: Vec<String>,
     pub project_files: Vec<String>,
     pub stack_keywords: Vec<String>,
+    pub symbols: Vec<String>,
+    pub custom_vocab: Vec<String>,
     pub identifiers: Vec<String>,
     pub scan_ms: u128,
 }
 
 impl RepoContext {
-    /// Scan `dir` for git branch, modified files, top-level project files, and manifest keywords.
+    /// Scan `dir` with default options (symbols enabled, empty custom vocab).
     pub fn scan(dir: &Path) -> Self {
+        Self::scan_with_options(dir, &ScanOptions::default())
+    }
+
+    /// Scan `dir` for git branch, modified files, top-level project files, manifest keywords,
+    /// top-level source symbols, and user-provided custom vocabulary.
+    pub fn scan_with_options(dir: &Path, opts: &ScanOptions) -> Self {
         let start = Instant::now();
         let mut ctx = Self::default();
 
@@ -43,13 +67,29 @@ impl RepoContext {
         let mut files = BTreeSet::new();
         let mut keywords = BTreeSet::new();
         let mut idents = BTreeSet::new();
+        let mut symbols = BTreeSet::new();
 
         collect_dir_files(dir, "", 0, 2, 80, &mut files);
         for m in &ctx.modified_files {
-            files.insert(m.clone());
+            if !m.ends_with('/') {
+                files.insert(m.clone());
+            }
         }
 
         inspect_manifests(dir, &mut keywords, &mut idents);
+
+        if opts.extract_symbols {
+            collect_source_symbols(dir, &ctx.modified_files, &files, 250, &mut symbols);
+        }
+
+        let mut custom = BTreeSet::new();
+        for term in &opts.custom_vocab {
+            let trimmed = term.trim();
+            if !trimmed.is_empty() {
+                custom.insert(trimmed.to_string());
+                idents.insert(trimmed.to_string());
+            }
+        }
 
         if let Some(ref repo) = ctx.repo_name {
             idents.insert(repo.clone());
@@ -69,16 +109,21 @@ impl RepoContext {
         for kw in &keywords {
             idents.insert(kw.clone());
         }
+        for sym in &symbols {
+            idents.insert(sym.clone());
+        }
 
         ctx.project_files = files.into_iter().collect();
         ctx.stack_keywords = keywords.into_iter().collect();
+        ctx.symbols = symbols.into_iter().collect();
+        ctx.custom_vocab = custom.into_iter().collect();
         ctx.identifiers = idents.into_iter().collect();
         ctx.scan_ms = start.elapsed().as_millis();
         ctx
     }
 
     /// Format a compact Whisper `<|startofprev|>` initial prompt biasing the decoder
-    /// toward active repository branch names, modified paths, and stack terminology.
+    /// toward active repository branch names, modified paths, symbols, custom vocab, and stack terminology.
     pub fn build_initial_prompt(&self, max_chars: usize) -> String {
         if max_chars == 0 {
             return String::new();
@@ -91,11 +136,21 @@ impl RepoContext {
         if let Some(ref branch) = self.branch {
             parts.push(format!("branch {branch}"));
         }
+        if !self.custom_vocab.is_empty() {
+            let vocab = self
+                .custom_vocab
+                .iter()
+                .take(12)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            parts.push(format!("terms: {vocab}"));
+        }
         if !self.stack_keywords.is_empty() {
             let stack = self
                 .stack_keywords
                 .iter()
-                .take(12)
+                .take(10)
                 .cloned()
                 .collect::<Vec<_>>()
                 .join(", ");
@@ -104,12 +159,12 @@ impl RepoContext {
 
         let mut prioritized_files = Vec::new();
         for f in &self.modified_files {
-            if !prioritized_files.contains(f) {
+            if !f.ends_with('/') && !prioritized_files.contains(f) {
                 prioritized_files.push(f.clone());
             }
         }
         for f in &self.project_files {
-            if prioritized_files.len() >= 14 {
+            if prioritized_files.len() >= 12 {
                 break;
             }
             if !prioritized_files.contains(f) {
@@ -118,6 +173,17 @@ impl RepoContext {
         }
         if !prioritized_files.is_empty() {
             parts.push(format!("files: {}", prioritized_files.join(", ")));
+        }
+
+        if !self.symbols.is_empty() {
+            let syms = self
+                .symbols
+                .iter()
+                .take(12)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            parts.push(format!("symbols: {syms}"));
         }
 
         let joined = parts.join(". ");
@@ -133,8 +199,8 @@ impl RepoContext {
     }
 }
 
-/// Strip speech fillers, normalize spoken filenames/paths, and deterministically snap
-/// mangled tokens to exact repository matches.
+/// Strip speech fillers, normalize spoken filenames/paths, fix developer homophones,
+/// and deterministically snap spoken symbols/filenames/custom-vocab to exact repo matches.
 pub fn post_process_transcript(
     raw: &str,
     ctx: Option<&RepoContext>,
@@ -149,6 +215,7 @@ pub fn post_process_transcript(
     text = fix_dev_homophones(&text);
 
     if let Some(repo) = ctx {
+        text = snap_spoken_symbols(&text, repo);
         text = snap_repo_tokens(&text, repo, fuzzy_threshold);
     }
 
@@ -213,16 +280,144 @@ fn normalize_spoken_paths(input: &str) -> String {
 }
 
 /// Correct common STT dev-jargon homophones (e.g., smaller Whisper models frequently
-/// transcribe spoken `git <subcommand>` as `get <subcommand>`).
+/// transcribe spoken `git <subcommand>` as `get <subcommand>`, `kubectl` as `cube control`, etc.).
 fn fix_dev_homophones(input: &str) -> String {
     static GIT_HOMOPHONE_RE: OnceLock<Regex> = OnceLock::new();
-    let re = GIT_HOMOPHONE_RE.get_or_init(|| {
+    static KUBECTL_RE: OnceLock<Regex> = OnceLock::new();
+    static PYTEST_RE: OnceLock<Regex> = OnceLock::new();
+    static RUSTFMT_RE: OnceLock<Regex> = OnceLock::new();
+    static NODE_MODULES_RE: OnceLock<Regex> = OnceLock::new();
+
+    let git_re = GIT_HOMOPHONE_RE.get_or_init(|| {
         Regex::new(
             r"(?i)\bget\s+(status|diff|push|pull|commit|checkout|log|reset|branch|rebase|merge|stash|add|clone|fetch|clean|init|tag|cherry-pick)\b",
         )
         .expect("valid git homophone regex")
     });
-    re.replace_all(input, "git $1").into_owned()
+    let kubectl_re = KUBECTL_RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:cube|kube)\s+(?:ctl|control|cuddle)\b").expect("valid kubectl regex")
+    });
+    let pytest_re = PYTEST_RE
+        .get_or_init(|| Regex::new(r"(?i)\b(?:pie|pi)\s+test\b").expect("valid pytest re"));
+    let rustfmt_re = RUSTFMT_RE
+        .get_or_init(|| Regex::new(r"(?i)\brust\s+f\s*m\s*t\b").expect("valid rustfmt re"));
+    let node_mods_re = NODE_MODULES_RE
+        .get_or_init(|| Regex::new(r"(?i)\bnode\s+modules\b").expect("valid node_modules re"));
+
+    let s = git_re.replace_all(input, "git $1");
+    let s = kubectl_re.replace_all(&s, "kubectl");
+    let s = pytest_re.replace_all(&s, "pytest");
+    let s = rustfmt_re.replace_all(&s, "rustfmt");
+    let s = node_mods_re.replace_all(&s, "node_modules");
+    s.into_owned()
+}
+
+/// Snap multi-word spoken phrases to exact repo symbols and multi-part custom vocabulary terms
+/// (e.g. `"guard shell command"` -> `guard_shell_command`, `"repo context"` -> `RepoContext`,
+/// `"ps read line"` -> `PSReadLine`).
+fn snap_spoken_symbols(input: &str, ctx: &RepoContext) -> String {
+    if ctx.symbols.is_empty() && ctx.custom_vocab.is_empty() {
+        return input.to_string();
+    }
+
+    // Build lookup map from lowercased space-separated word sequence (len 2..=4) -> canonical symbol
+    let mut phrase_map: HashMap<Vec<String>, &str> = HashMap::new();
+    for term in ctx.custom_vocab.iter().chain(ctx.symbols.iter()) {
+        let parts = split_identifier_words(term);
+        if parts.len() >= 2 && parts.len() <= 4 {
+            phrase_map.entry(parts).or_insert(term.as_str());
+        }
+    }
+    if phrase_map.is_empty() {
+        return input.to_string();
+    }
+
+    let tokens: Vec<&str> = input.split_whitespace().collect();
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+
+    while i < tokens.len() {
+        let mut matched_len = 0usize;
+        let mut replacement: Option<String> = None;
+
+        // Longest-match first (4 down to 2 words)
+        for win in (2..=4).rev() {
+            if i + win > tokens.len() {
+                continue;
+            }
+            let (lead_first, _, _) = split_punct(tokens[i]);
+            let (_, _, trail_last) = split_punct(tokens[i + win - 1]);
+
+            let mut valid = true;
+            let mut key = Vec::with_capacity(win);
+            for offset in 0..win {
+                let (l, core, t) = split_punct(tokens[i + offset]);
+                if (offset > 0 && !l.is_empty())
+                    || (offset + 1 < win && !t.is_empty())
+                    || core.is_empty()
+                {
+                    valid = false;
+                    break;
+                }
+                key.push(core.to_ascii_lowercase());
+            }
+
+            if valid {
+                if let Some(&sym) = phrase_map.get(&key) {
+                    matched_len = win;
+                    replacement = Some(format!("{lead_first}{sym}{trail_last}"));
+                    break;
+                }
+            }
+        }
+
+        if let Some(rep) = replacement {
+            out.push(rep);
+            i += matched_len;
+        } else {
+            out.push(tokens[i].to_string());
+            i += 1;
+        }
+    }
+
+    out.join(" ")
+}
+
+/// Split snake_case, kebab-case, camelCase, and PascalCase identifiers into lowercased words.
+/// Example: `guard_shell_command` -> `["guard", "shell", "command"]`,
+/// `PSReadLine` -> `["ps", "read", "line"]`, `RepoContext` -> `["repo", "context"]`.
+pub fn split_identifier_words(ident: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let chars: Vec<char> = ident.chars().collect();
+
+    for (idx, &ch) in chars.iter().enumerate() {
+        if matches!(ch, '_' | '-' | '/' | '.') {
+            if !current.is_empty() {
+                words.push(current.to_ascii_lowercase());
+                current.clear();
+            }
+            continue;
+        }
+
+        let prev_lower = idx > 0 && chars[idx - 1].is_ascii_lowercase();
+        let next_lower = idx + 1 < chars.len() && chars[idx + 1].is_ascii_lowercase();
+        let prev_upper = idx > 0 && chars[idx - 1].is_ascii_uppercase();
+
+        if ch.is_ascii_uppercase()
+            && !current.is_empty()
+            && (prev_lower || (prev_upper && next_lower))
+        {
+            words.push(current.to_ascii_lowercase());
+            current.clear();
+        }
+        current.push(ch);
+    }
+
+    if !current.is_empty() {
+        words.push(current.to_ascii_lowercase());
+    }
+    words
 }
 
 fn snap_repo_tokens(input: &str, ctx: &RepoContext, threshold: f64) -> String {
@@ -231,9 +426,6 @@ fn snap_repo_tokens(input: &str, ctx: &RepoContext, threshold: f64) -> String {
     }
 
     let stopwords = common_english_words();
-
-    // First pass: check bigrams for split branch/file names like "mvp core" -> "feat/mvp-core"
-    // or "cargo toml" -> "Cargo.toml" or "safety rs" -> "src/safety.rs".
     let raw_tokens: Vec<&str> = input.split_whitespace().collect();
     let mut out_tokens: Vec<String> = Vec::with_capacity(raw_tokens.len());
     let mut i = 0;
@@ -294,7 +486,7 @@ fn snap_single_token(
         }
     }
 
-    // 2. Exact case-insensitive match against repo paths/branch/manifest names.
+    // 2. Exact case-insensitive match against custom vocab, repo paths, branch, symbols, manifests.
     if let Some(exact) = find_exact_case_insensitive(token, ctx) {
         if (looks_technical(token) || looks_technical(exact) || exact.eq_ignore_ascii_case(token))
             && exact != token
@@ -323,9 +515,8 @@ fn snap_single_token(
 
     let mut best: Option<(&str, f64)> = None;
     for candidate in &ctx.identifiers {
-        // Only fuzzily snap to distinctively repo-specific tokens (paths, hyphenated/underscored
-        // identifiers, branch names, crate names) — never short generic words.
-        if candidate.len() < 5 || !looks_technical(candidate) {
+        let is_custom = ctx.custom_vocab.iter().any(|c| c == candidate);
+        if candidate.len() < 5 || (!looks_technical(candidate) && !is_custom) {
             continue;
         }
         let cand_lower = candidate.to_ascii_lowercase();
@@ -353,6 +544,11 @@ fn snap_single_token(
 }
 
 fn find_exact_case_insensitive<'a>(needle: &str, ctx: &'a RepoContext) -> Option<&'a str> {
+    for term in &ctx.custom_vocab {
+        if term.eq_ignore_ascii_case(needle) {
+            return Some(term.as_str());
+        }
+    }
     if let Some(ref branch) = ctx.branch {
         if branch.eq_ignore_ascii_case(needle) {
             return Some(branch.as_str());
@@ -366,6 +562,11 @@ fn find_exact_case_insensitive<'a>(needle: &str, ctx: &'a RepoContext) -> Option
     for f in &ctx.project_files {
         if f.eq_ignore_ascii_case(needle) {
             return Some(f.as_str());
+        }
+    }
+    for sym in &ctx.symbols {
+        if sym.eq_ignore_ascii_case(needle) {
+            return Some(sym.as_str());
         }
     }
     for id in &ctx.identifiers {
@@ -392,7 +593,6 @@ fn find_by_basename<'a>(basename: &str, ctx: &'a RepoContext) -> Option<&'a str>
     if matches.len() == 1 {
         return Some(matches.remove(0));
     }
-    // Prefer a modified file if there are multiple matches
     for m in &ctx.modified_files {
         if Path::new(m)
             .file_name()
@@ -435,6 +635,76 @@ fn is_code_extension(s: &str) -> bool {
             | "go"
             | "lock"
     )
+}
+
+fn is_symbol_source_file(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "rs" | "py" | "ts" | "tsx" | "js" | "jsx" | "go"
+            )
+        })
+}
+
+/// Extract top-level code symbols (`fn`, `struct`, `enum`, `trait`, `class`, `def`, `function`,
+/// `interface`, `type`, `func`) from modified files first, then key source files.
+fn collect_source_symbols(
+    base: &Path,
+    modified_files: &[String],
+    project_files: &BTreeSet<String>,
+    limit: usize,
+    out: &mut BTreeSet<String>,
+) {
+    static SYMBOL_RE: OnceLock<Regex> = OnceLock::new();
+    let re = SYMBOL_RE.get_or_init(|| {
+        Regex::new(
+            r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+|export\s+)?(?:async\s+|unsafe\s+)?(?:fn|struct|enum|trait|class|def|function|interface|type|func)\s+([A-Za-z_][A-Za-z0-9_]{3,})",
+        )
+        .expect("valid symbol extraction regex")
+    });
+
+    let mut targets: Vec<&str> = Vec::new();
+    for m in modified_files {
+        if is_symbol_source_file(m) && targets.len() < 30 {
+            targets.push(m.as_str());
+        }
+    }
+    for f in project_files {
+        if targets.len() >= 30 {
+            break;
+        }
+        if is_symbol_source_file(f) && !targets.contains(&f.as_str()) {
+            targets.push(f.as_str());
+        }
+    }
+
+    for rel in targets {
+        if out.len() >= limit {
+            break;
+        }
+        let full = base.join(rel);
+        let Ok(meta) = fs::metadata(&full) else {
+            continue;
+        };
+        if meta.len() > 256 * 1024 {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(&full) else {
+            continue;
+        };
+        for caps in re.captures_iter(&content) {
+            if out.len() >= limit {
+                break;
+            }
+            let sym = &caps[1];
+            if !matches!(sym, "main" | "test" | "tests" | "default" | "new" | "from") {
+                out.insert(sym.to_string());
+            }
+        }
+    }
 }
 
 fn split_punct(token: &str) -> (&str, &str, &str) {
@@ -525,7 +795,6 @@ fn read_git_status_files(dir: &Path, limit: usize) -> Vec<String> {
                 return None;
             }
             let raw_path = line[3..].trim();
-            // Handle rename lines: `old -> new`
             let path = raw_path
                 .rsplit(" -> ")
                 .next()
@@ -592,7 +861,6 @@ fn collect_dir_files(
 }
 
 fn inspect_manifests(dir: &Path, keywords: &mut BTreeSet<String>, idents: &mut BTreeSet<String>) {
-    // Rust: Cargo.toml
     let cargo_toml = dir.join("Cargo.toml");
     if let Ok(raw) = fs::read_to_string(&cargo_toml) {
         keywords.insert("Rust".into());
@@ -613,7 +881,6 @@ fn inspect_manifests(dir: &Path, keywords: &mut BTreeSet<String>, idents: &mut B
         }
     }
 
-    // JavaScript / TypeScript: package.json
     let pkg_json = dir.join("package.json");
     if let Ok(raw) = fs::read_to_string(&pkg_json) {
         keywords.insert("Node.js".into());
@@ -632,7 +899,6 @@ fn inspect_manifests(dir: &Path, keywords: &mut BTreeSet<String>, idents: &mut B
         }
     }
 
-    // Python: pyproject.toml
     let pyproject = dir.join("pyproject.toml");
     if let Ok(raw) = fs::read_to_string(&pyproject) {
         keywords.insert("Python".into());
@@ -648,12 +914,10 @@ fn inspect_manifests(dir: &Path, keywords: &mut BTreeSet<String>, idents: &mut B
         }
     }
 
-    // Go: go.mod
     if dir.join("go.mod").exists() {
         keywords.insert("Go".into());
     }
 
-    // Makefile
     let makefile = dir.join("Makefile");
     if let Ok(raw) = fs::read_to_string(&makefile) {
         keywords.insert("make".into());
@@ -707,6 +971,12 @@ mod tests {
                 "src/context.rs".into(),
             ],
             stack_keywords: vec!["Rust".into(), "cargo".into(), "candle-core".into()],
+            symbols: vec![
+                "guard_shell_command".into(),
+                "RepoContext".into(),
+                "CandleWhisperEngine".into(),
+            ],
+            custom_vocab: vec!["PSReadLine".into(), "PostgreSQL".into()],
             identifiers: vec![
                 "voxsh".into(),
                 "feat/mvp-core".into(),
@@ -718,6 +988,10 @@ mod tests {
                 "safety.rs".into(),
                 "context.rs".into(),
                 "candle-core".into(),
+                "guard_shell_command".into(),
+                "RepoContext".into(),
+                "PSReadLine".into(),
+                "PostgreSQL".into(),
             ],
             scan_ms: 2,
         }
@@ -747,23 +1021,61 @@ mod tests {
     }
 
     #[test]
-    fn fixes_git_dev_homophones() {
-        let out = post_process_transcript("Show get status and get diff", None, 0.86);
-        assert_eq!(out, "Show git status and git diff");
+    fn snaps_multi_word_spoken_symbols_and_custom_vocab() {
+        let ctx = sample_ctx();
+        let out = post_process_transcript(
+            "update guard shell command in repo context for ps read line and postgresql",
+            Some(&ctx),
+            0.86,
+        );
+        assert_eq!(
+            out,
+            "update guard_shell_command in RepoContext for PSReadLine and PostgreSQL"
+        );
+    }
+
+    #[test]
+    fn fixes_git_and_cli_dev_homophones() {
+        let out = post_process_transcript(
+            "Show get status, run pie test, check cube control and node modules",
+            None,
+            0.86,
+        );
+        assert_eq!(
+            out,
+            "Show git status, run pytest, check kubectl and node_modules"
+        );
+    }
+
+    #[test]
+    fn splits_identifier_words_across_casings() {
+        assert_eq!(
+            split_identifier_words("guard_shell_command"),
+            vec!["guard", "shell", "command"]
+        );
+        assert_eq!(
+            split_identifier_words("PSReadLine"),
+            vec!["ps", "read", "line"]
+        );
+        assert_eq!(
+            split_identifier_words("CandleWhisperEngine"),
+            vec!["candle", "whisper", "engine"]
+        );
     }
 
     #[test]
     fn builds_compact_initial_prompt() {
         let ctx = sample_ctx();
-        let prompt = ctx.build_initial_prompt(200);
+        let prompt = ctx.build_initial_prompt(260);
         assert!(prompt.contains("voxsh"));
         assert!(prompt.contains("feat/mvp-core"));
+        assert!(prompt.contains("PSReadLine"));
         assert!(prompt.contains("src/safety.rs"));
-        assert!(prompt.len() <= 200);
+        assert!(prompt.len() <= 260);
     }
 
     #[test]
-    fn scans_real_temp_project_fast() {
+    fn scans_real_temp_project_including_symbols_and_custom_vocab() {
         let tmp = tempfile::tempdir().unwrap();
         fs::write(
             tmp.path().join("Cargo.toml"),
@@ -771,11 +1083,26 @@ mod tests {
         )
         .unwrap();
         fs::create_dir_all(tmp.path().join("src")).unwrap();
-        fs::write(tmp.path().join("src/main.rs"), "fn main() {}").unwrap();
-        let ctx = RepoContext::scan(tmp.path());
+        fs::write(
+            tmp.path().join("src/main.rs"),
+            "pub struct AudioPipeline {}\npub fn capture_microphone_frames() {}\nfn main() {}\n",
+        )
+        .unwrap();
+        let ctx = RepoContext::scan_with_options(
+            tmp.path(),
+            &ScanOptions {
+                extract_symbols: true,
+                custom_vocab: vec!["MyCustomCLI".into()],
+            },
+        );
         assert!(ctx.stack_keywords.contains(&"Rust".to_string()));
         assert!(ctx.stack_keywords.contains(&"clap".to_string()));
         assert!(ctx.project_files.contains(&"src/main.rs".to_string()));
+        assert!(ctx.symbols.contains(&"AudioPipeline".to_string()));
+        assert!(ctx
+            .symbols
+            .contains(&"capture_microphone_frames".to_string()));
+        assert!(ctx.custom_vocab.contains(&"MyCustomCLI".to_string()));
         assert!(ctx.scan_ms < 250);
     }
 }

@@ -110,3 +110,36 @@ fn daemon_status_reports_not_running_in_isolated_env() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("not running"));
 }
+
+#[test]
+fn dual_hook_binds_both_agent_and_shell_modes_for_all_shells() {
+    for shell in ["powershell", "zsh", "bash", "fish"] {
+        let out = voxsh_bin()
+            .args([
+                "hook",
+                shell,
+                "--dual",
+                "--key",
+                "Ctrl+G",
+                "--shell-key",
+                "Alt+G",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "dual hook failed for {shell}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("agent"), "missing agent mode for {shell}");
+        assert!(stdout.contains("shell"), "missing shell mode for {shell}");
+    }
+}
+
+#[test]
+fn init_list_includes_middle_tier_quantized_models() {
+    let out = voxsh_bin().args(["init", "--list"]).output().unwrap();
+    assert!(out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("large-v3-turbo-q4"));
+    assert!(stderr.contains("small-q4"));
+    assert!(stderr.contains("base-q8"));
+    assert!(stderr.contains("base-q4"));
+}

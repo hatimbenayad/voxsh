@@ -48,50 +48,63 @@ voxsh init --list
 voxsh init --model tiny-en-q8
 ```
 
-### 3. Check Your Setup
+### 3. Check & Calibrate Your Setup
 
 ```bash
 voxsh doctor
+
+# Live 2-second microphone noise-floor & Silero VAD calibration
+voxsh doctor --mic-test
 ```
 
-### 4. Bind Your Shell Hotkey (Default: `Ctrl+G`)
+### 4. Bind Your Shell Hotkeys (Single or Dual Mode)
+
+Bind **both** `Ctrl+G` (`agent` dictation) and `Alt+G` (`shell` guarded one-liners) at once with `--dual` (or omit `--dual` for a single hotkey):
 
 **PowerShell** (`$PROFILE`):
 ```powershell
-voxsh hook powershell --key Ctrl+G | Out-String | Invoke-Expression
+voxsh hook powershell --dual | Out-String | Invoke-Expression
 ```
 
 **Zsh** (`~/.zshrc`):
 ```zsh
-eval "$(voxsh hook zsh --key Ctrl+G)"
+eval "$(voxsh hook zsh --dual)"
 ```
 
 **Bash** (`~/.bashrc`):
 ```bash
-eval "$(voxsh hook bash --key Ctrl+G)"
+eval "$(voxsh hook bash --dual)"
 ```
 
 **Fish** (`~/.config/fish/config.fish`):
 ```fish
-voxsh hook fish --key Ctrl+G | source
+voxsh hook fish --dual | source
 ```
 
-> Prefer `Alt+V` or default `shell` mode? Pass `--key Alt+V --mode shell` to `voxsh hook`.
+> Customize hotkeys with `--key Ctrl+G --shell-key Alt+G`, or bind a single chord with `voxsh hook <shell> --key Alt+V --mode shell`.
 
-### 5. Optional: Warm-Model Daemon for Zero-Reload Latency
+### 5. Optional: Detached & Auto-Start Warm-Model Daemon
 
 By default `voxsh listen` runs standalone with zero background processes. To eliminate model-load latency across repeated hotkey presses, run the pure-Rust loopback daemon (`127.0.0.1`, per-session random auth token):
 
 ```bash
-# Keep your configured model (or a fast CPU model like tiny-en-q8) warm in RAM
-voxsh daemon --model tiny-en-q8
+# Start detached in the background (auto-exits after 10 min idle by default)
+voxsh daemon --background --model base-q4
 
-# Inspect or stop from another terminal
+# Inspect or stop from any terminal
 voxsh daemon --status
 voxsh daemon --stop
 ```
 
-`voxsh listen` automatically detects the warm daemon when serving the requested model and falls back transparently to in-process inference otherwise. Pass `-v` / `--verbose` to `voxsh listen` to inspect inference timing on `stderr`.
+Or enable automatic startup in `config.toml`:
+
+```toml
+[daemon]
+auto_start = true
+idle_secs = 600
+```
+
+`voxsh listen` automatically routes to the warm daemon when serving the requested model and falls back transparently to in-process inference otherwise. Pass `--beep` for subtle start/stop cues or `-v` / `--verbose` to inspect timing stats on `stderr`.
 
 ---
 
@@ -102,9 +115,9 @@ voxsh daemon --stop
 - **`--mode agent` (default):** Strips speech fillers (`um`, `uh`, `erm`), fixes developer homophones (`get status` → `git status`), and snaps spoken filenames/branches (`cargo dot toml` → `Cargo.toml`, `source slash safety dot rs` → `src/safety.rs`) for terminal coding agents like Claude Code, Codex, and OpenCode.
 - **`--mode shell`:** Translates spoken intent into a shell one-liner using an optional local OpenAI-compatible LLM endpoint (Ollama / `llama.cpp` server configured in `config.toml`), with a fast deterministic offline fallback when no local LLM is running.
 
-### Repo-Aware Jargon & Context
+### Repo-Aware Jargon, Symbols & Custom Vocabulary
 
-Before transcription, `voxsh` performs a lightweight scan of `cwd` (current Git branch, `git status --short` modified paths, top-level files, and `Cargo.toml` / `package.json` / `pyproject.toml` / `Makefile` keywords). It passes those identifiers into Whisper's `<|startofprev|>` initial prompt window and snaps mangled tokens back to exact repo matches. Pass `--no-context` to disable.
+While opening the microphone (zero added latency via background scanning), `voxsh` inspects `cwd` for the current Git branch, `git status --short` modified paths, top-level files, manifest dependencies (`Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`, `Makefile`), and top-level source symbols (`fn`, `struct`, `enum`, `trait`, `class`, `def`, `function`, `interface`, `func`). It biases Whisper's `<|startofprev|>` prompt and snaps spoken phrases (`"guard shell command"` → `guard_shell_command`, `"cargo dot toml"` → `Cargo.toml`, `"safety rs"` → `src/safety.rs`). You can also define team/domain terms in `[context].custom_vocab`. Pass `--no-context` to disable.
 
 ### Deterministic Safety Guard (`shell` mode)
 
@@ -124,6 +137,9 @@ so accidental `Enter` becomes a harmless comment across PowerShell, Zsh, Bash, a
 |---|---|---|---|
 | `large-v3-turbo-q4` *(default)* | GGUF Q4_0 | ~444 MB | Fast 4-decoder-layer multilingual Whisper Large-v3-Turbo |
 | `large-v3-turbo-q8` | GGUF Q8_0 | ~827 MB | Near-lossless Q8_0 Whisper Large-v3-Turbo |
+| `small-q4` | GGUF Q4_0 | ~135 MB | Balanced multilingual CPU-friendly Q4_0 model |
+| `base-q8` | GGUF Q8_0 | ~77 MB | High-accuracy fast multilingual Q8_0 model |
+| `base-q4` | GGUF Q4_0 | ~43 MB | Fast multilingual CPU sweet-spot Q4_0 model |
 | `tiny-en-q8` | GGUF Q8_0 | ~42 MB | Sub-second CPU-friendly English model |
 | `tiny-en-q4` | GGUF Q4_0 | ~24 MB | Ultra-compact English model for low-RAM laptops & CI |
 | `base-en` | Safetensors | ~279 MB | OpenAI official English base model |
