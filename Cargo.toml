@@ -1,0 +1,48 @@
+[package]
+name = "voxsh"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+authors = ["hatimbenayad"]
+license = "MIT"
+description = "100% local, cross-platform voice-to-terminal CLI with repo-aware dictation and shell-buffer injection."
+repository = "https://github.com/hatimbenayad/voxsh"
+keywords = ["voice", "cli", "whisper", "terminal", "speech-to-text"]
+categories = ["command-line-utilities", "multimedia::audio"]
+
+[features]
+default = []
+cuda = ["candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda"]
+metal = ["candle-core/metal", "candle-nn/metal", "candle-transformers/metal"]
+accelerate = ["candle-core/accelerate", "candle-nn/accelerate", "candle-transformers/accelerate"]
+mkl = ["candle-core/mkl", "candle-nn/mkl", "candle-transformers/mkl"]
+
+[dependencies]
+anyhow = "1.0"
+candle-core = "0.11"
+candle-nn = "0.11"
+candle-transformers = "0.11"
+clap = { version = "4.6", features = ["derive", "env"] }
+cpal = "0.18"
+ctrlc = "3.5"
+directories = "6.0"
+indicatif = "0.18"
+regex = "1.13"
+rubato = "5.2"
+rustvani-vad = "0.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
+strsim = "0.11"
+tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
+toml = "1.2"
+ureq = { version = "3.6", default-features = false, features = ["native-tls", "json", "gzip"] }
+
+[dev-dependencies]
+tempfile = "3.19"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
