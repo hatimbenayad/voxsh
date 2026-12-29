@@ -61,6 +61,14 @@ pub enum Commands {
         #[arg(long, value_name = "PATH")]
         input_wav: Option<PathBuf>,
 
+        /// Emit a subtle terminal bell (`\x07` on stderr) on recording start and stop.
+        #[arg(long)]
+        beep: bool,
+
+        /// Experimental: trim the Whisper encoder mel window for short clips.
+        #[arg(long)]
+        adaptive_window: bool,
+
         /// Print latency diagnostics (repo scan, inference backend, timing) to stderr.
         #[arg(long, short)]
         verbose: bool,
@@ -71,6 +79,10 @@ pub enum Commands {
         /// Model alias to keep resident in memory (defaults to config `model.name`).
         #[arg(long, short)]
         model: Option<String>,
+
+        /// Spawn the warm daemon detached in the background and return once ready.
+        #[arg(long, short)]
+        background: bool,
 
         /// Stop an already-running local voxsh daemon.
         #[arg(long)]
@@ -91,17 +103,33 @@ pub enum Commands {
         #[arg(value_enum)]
         shell: ShellKind,
 
-        /// Key chord to bind (e.g. `Ctrl+G`, `Alt+V`). Defaults to config `shell.hotkey` (`Ctrl+G`).
+        /// Primary key chord to bind (e.g. `Ctrl+G`, `Alt+V`). Defaults to config `shell.hotkey` (`Ctrl+G`).
         #[arg(long, short)]
         key: Option<String>,
 
-        /// Default mode invoked by the hotkey (`agent` or `shell`).
+        /// Default mode invoked by the primary hotkey (`agent` or `shell`).
         #[arg(long, short, value_enum)]
         mode: Option<ListenMode>,
+
+        /// Emit dual bindings: primary chord (`Ctrl+G`) for `agent` mode + secondary chord (`Alt+G`) for `shell` mode.
+        #[arg(long)]
+        dual: bool,
+
+        /// Custom secondary key chord for `shell` mode (implies `--dual`, default from config: `Alt+G`).
+        #[arg(long)]
+        shell_key: Option<String>,
     },
 
     /// Inspect audio devices, downloaded models, GPU acceleration, local LLM, and shell status.
-    Doctor,
+    Doctor {
+        /// Record a short live microphone calibration sample to measure noise floor RMS and Silero VAD probability.
+        #[arg(long)]
+        mic_test: bool,
+
+        /// Duration in seconds for `--mic-test` (default: 2).
+        #[arg(long, default_value_t = 2)]
+        seconds: u64,
+    },
 
     /// Print, locate, or initialize the voxsh TOML configuration file.
     Config {

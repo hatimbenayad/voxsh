@@ -83,6 +83,19 @@ pub fn generate_hook(shell: ShellKind, key: &str, mode: ListenMode) -> String {
     }
 }
 
+/// Generate a dual-hotkey shell integration script binding `agent_key` to `--mode agent`
+/// and `shell_key` to `--mode shell` simultaneously.
+pub fn generate_dual_hook(shell: ShellKind, agent_key: &str, shell_key: &str) -> String {
+    let agent_chord = KeyChord::parse(agent_key);
+    let shell_chord = KeyChord::parse(shell_key);
+    match shell {
+        ShellKind::Powershell => powershell::render_dual_hook(&agent_chord, &shell_chord),
+        ShellKind::Zsh => zsh::render_dual_hook(&agent_chord, &shell_chord),
+        ShellKind::Bash => bash::render_dual_hook(&agent_chord, &shell_chord),
+        ShellKind::Fish => fish::render_dual_hook(&agent_chord, &shell_chord),
+    }
+}
+
 /// Result of translating spoken intent into a shell one-liner (`--mode shell`).
 #[derive(Debug, Clone)]
 pub struct ShellTranslation {
@@ -553,6 +566,11 @@ mod tests {
             let script = generate_hook(shell, "Alt+V", ListenMode::Agent);
             assert!(script.contains("voxsh listen"));
             assert!(script.contains("--mode agent"));
+
+            let dual = generate_dual_hook(shell, "Ctrl+G", "Alt+G");
+            assert!(dual.contains("voxsh listen"));
+            assert!(dual.contains("agent"));
+            assert!(dual.contains("shell"));
         }
     }
 }

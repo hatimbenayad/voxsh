@@ -8,6 +8,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -105,7 +106,12 @@ pub fn run_daemon(
         spec.display_name
     );
     let load_start = Instant::now();
-    let mut engine = CandleWhisperEngine::load(&paths, &cfg.model.language, cfg.model.threads)?;
+    let mut engine = CandleWhisperEngine::load(
+        &paths,
+        &cfg.model.language,
+        cfg.model.threads,
+        cfg.model.adaptive_window,
+    )?;
     let load_ms = load_start.elapsed().as_millis();
 
     let listener =
@@ -388,6 +394,71 @@ pub fn stop_daemon() -> Result<bool> {
     };
 
     Ok(stopped)
+}
+
+/// Spawn a detached background `voxsh daemon` process and wait up to `wait_secs` for it to become ready.
+pub fn spawn_background_daemon(
+    model_alias: &str,
+    idle_secs: Option<u64>,
+    wait_secs: u64,
+) -> Result<DaemonState> {
+    if let Some(existing) = check_daemon_status() {
+        if existing.model.eq_ignore_ascii_case(model_alias) {
+            return Ok(existing);
+        }
+        let _ = stop_daemon();
+    }
+
+    spawn_detached_process(model_alias, idle_secs)?;
+
+    let deadline = Instant::now() + Duration::from_secs(wait_secs.max(5));
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(120));
+        if let Some(st) = check_daemon_status() {
+            if st.model.eq_ignore_ascii_case(model_alias) {
+                return Ok(st);
+            }
+        }
+    }
+
+    bail!("timed out waiting for background voxsh daemon to load '{model_alias}'")
+}
+
+/// Non-blocking fire-and-forget spawn used when `[daemon].auto_start = true`.
+pub fn trigger_auto_start_async(model_alias: &str, idle_secs: u64) {
+    if check_daemon_status().is_some() {
+        return;
+    }
+    let _ = spawn_detached_process(model_alias, Some(idle_secs));
+}
+
+fn spawn_detached_process(model_alias: &str, idle_secs: Option<u64>) -> Result<()> {
+    let exe = std::env::current_exe().context("failed to locate current voxsh executable")?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("daemon")
+        .arg("--model")
+        .arg(model_alias)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    if let Some(secs) = idle_secs {
+        if secs > 0 {
+            cmd.arg("--idle-secs").arg(secs.to_string());
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+    }
+
+    cmd.spawn()
+        .context("failed to spawn detached voxsh daemon process")?;
+    Ok(())
 }
 
 fn read_state_file() -> Result<Option<DaemonState>> {

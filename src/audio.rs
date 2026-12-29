@@ -127,6 +127,119 @@ fn select_input_device(device_filter: Option<&str>) -> Result<(cpal::Device, Str
     Ok((dev, name))
 }
 
+#[derive(Debug, Clone)]
+pub struct MicCalibration {
+    pub device_name: String,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub duration_secs: f32,
+    pub avg_rms: f32,
+    pub peak_rms: f32,
+    pub max_vad_prob: f32,
+    pub speech_frames: usize,
+    pub total_frames: usize,
+    pub recommended_min_rms: f32,
+}
+
+/// Record a brief sample from the microphone and report RMS noise floor & Silero VAD stats.
+pub fn calibrate_microphone(device_filter: Option<&str>, seconds: u64) -> Result<MicCalibration> {
+    let secs = seconds.clamp(1, 10);
+    let (device, device_name) = select_input_device(device_filter)?;
+    let supported_cfg = device
+        .default_input_config()
+        .context("failed to query default input stream configuration")?;
+
+    let input_rate = supported_cfg.sample_rate();
+    let channels = supported_cfg.channels();
+    let sample_format = supported_cfg.sample_format();
+
+    let (tx, rx) = mpsc::channel::<Vec<f32>>();
+    let err_fn = |err: cpal::Error| {
+        eprintln!("[voxsh] audio stream warning: {err}");
+    };
+    let stream_cfg: cpal::StreamConfig = supported_cfg.into();
+    let stream = match sample_format {
+        SampleFormat::F32 => {
+            build_mono_stream::<f32>(&device, stream_cfg, channels as usize, tx, err_fn)?
+        }
+        SampleFormat::I16 => {
+            build_mono_stream::<i16>(&device, stream_cfg, channels as usize, tx, err_fn)?
+        }
+        SampleFormat::I32 => {
+            build_mono_stream::<i32>(&device, stream_cfg, channels as usize, tx, err_fn)?
+        }
+        SampleFormat::U16 => {
+            build_mono_stream::<u16>(&device, stream_cfg, channels as usize, tx, err_fn)?
+        }
+        SampleFormat::I8 => {
+            build_mono_stream::<i8>(&device, stream_cfg, channels as usize, tx, err_fn)?
+        }
+        SampleFormat::U8 => {
+            build_mono_stream::<u8>(&device, stream_cfg, channels as usize, tx, err_fn)?
+        }
+        other => bail!("unsupported audio input sample format: {other:?}"),
+    };
+
+    let vad = SileroVad::new().map_err(|e| anyhow!("failed to initialize Silero VAD: {e}"))?;
+    let mut resampler = StreamingResampler::new(input_rate, TARGET_SAMPLE_RATE)?;
+    let mut samples_16k = Vec::with_capacity((TARGET_SAMPLE_RATE as usize) * (secs as usize + 1));
+
+    stream.play().context("failed to start mic test stream")?;
+    let start = Instant::now();
+    let target = Duration::from_secs(secs);
+
+    while start.elapsed() < target {
+        if let Ok(chunk) = rx.recv_timeout(Duration::from_millis(25)) {
+            samples_16k.extend(resampler.push(&chunk)?);
+        }
+    }
+    drop(stream);
+    samples_16k.extend(resampler.flush());
+
+    let mut rms_sum = 0.0f32;
+    let mut peak_rms = 0.0f32;
+    let mut max_vad_prob = 0.0f32;
+    let mut speech_frames = 0usize;
+    let mut total_frames = 0usize;
+
+    for win in samples_16k.as_chunks::<SAMPLES_PER_WINDOW>().0 {
+        total_frames += 1;
+        let rms = frame_rms(win);
+        rms_sum += rms;
+        if rms > peak_rms {
+            peak_rms = rms;
+        }
+        let bytes = f32_frame_to_i16_le(win);
+        let prob = vad.infer(&bytes).unwrap_or(0.0);
+        if prob > max_vad_prob {
+            max_vad_prob = prob;
+        }
+        if prob >= 0.5 {
+            speech_frames += 1;
+        }
+    }
+
+    let avg_rms = if total_frames > 0 {
+        rms_sum / total_frames as f32
+    } else {
+        0.0
+    };
+    let recommended_min_rms = (avg_rms * 1.5).clamp(0.003, 0.05);
+
+    Ok(MicCalibration {
+        device_name,
+        sample_rate: input_rate,
+        channels,
+        duration_secs: samples_16k.len() as f32 / TARGET_SAMPLE_RATE as f32,
+        avg_rms,
+        peak_rms,
+        max_vad_prob,
+        speech_frames,
+        total_frames,
+        recommended_min_rms,
+    })
+}
+
 /// Capture microphone audio, downmix to mono, resample to 16 kHz `f32`, and stop on
 /// Silero VAD end-of-speech, manual Enter/Ctrl+C, or `max_seconds`.
 ///
@@ -136,6 +249,7 @@ pub fn capture_audio(
     vad_cfg: &VadConfig,
     device_override: Option<&str>,
     max_seconds_override: Option<u64>,
+    beep_override: bool,
 ) -> Result<CaptureResult> {
     let filter = device_override.or(audio_cfg.device.as_deref());
     let (device, device_name) = select_input_device(filter)?;
@@ -210,7 +324,11 @@ pub fn capture_audio(
 
     let start = Instant::now();
     let mut last_status = Instant::now() - Duration::from_secs(1);
+    let emit_beep = beep_override || audio_cfg.beep;
 
+    if emit_beep {
+        eprint!("\x07");
+    }
     eprint!(
         "\r\x1b[2K[voxsh] listening on '{}' (speak now; Enter/Ctrl+C to stop)...",
         truncate_label(&device_name, 36)
@@ -320,6 +438,11 @@ pub fn capture_audio(
     }
 
     drop(stream);
+
+    if emit_beep {
+        eprint!("\x07");
+        let _ = io::stderr().flush();
+    }
 
     // Flush any remaining buffered samples if speech was captured
     if speech_started {
