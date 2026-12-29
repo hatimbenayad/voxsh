@@ -98,18 +98,23 @@ pub struct CandleWhisperEngine {
     backend_label: String,
     multilingual: bool,
     language: String,
+    adaptive_window: bool,
     sot_token: u32,
     eot_token: u32,
     transcribe_token: Option<u32>,
     no_timestamps_token: u32,
     start_of_prev_token: Option<u32>,
     no_speech_tokens: Vec<u32>,
-    suppress_tokens: Vec<u32>,
-    timestamp_begin: u32,
+    suppress_mask: Vec<bool>,
 }
 
 impl CandleWhisperEngine {
-    pub fn load(paths: &LocalModelPaths, language: &str, threads: Option<usize>) -> Result<Self> {
+    pub fn load(
+        paths: &LocalModelPaths,
+        language: &str,
+        threads: Option<usize>,
+        adaptive_window: bool,
+    ) -> Result<Self> {
         if !paths.exists_all() {
             bail!(
                 "model '{}' is not downloaded at {}; run `voxsh init --model {}` first",
@@ -197,7 +202,14 @@ impl CandleWhisperEngine {
             .token_to_id("<|0.00|>")
             .unwrap_or(no_timestamps_token + 1);
 
-        let mut suppress_tokens = whisper_cfg.suppress_tokens.clone();
+        let mut suppress_mask = vec![false; whisper_cfg.vocab_size];
+        for &id in &whisper_cfg.suppress_tokens {
+            if id != eot_token {
+                if let Some(slot) = suppress_mask.get_mut(id as usize) {
+                    *slot = true;
+                }
+            }
+        }
         for special in [
             m::SOT_TOKEN,
             m::TRANSCRIBE_TOKEN,
@@ -209,9 +221,20 @@ impl CandleWhisperEngine {
             "<|nocaptions|>",
         ] {
             if let Some(id) = tokenizer.token_to_id(special) {
-                if !suppress_tokens.contains(&id) {
-                    suppress_tokens.push(id);
+                if id != eot_token {
+                    if let Some(slot) = suppress_mask.get_mut(id as usize) {
+                        *slot = true;
+                    }
                 }
+            }
+        }
+        for (id, slot) in suppress_mask
+            .iter_mut()
+            .enumerate()
+            .skip(timestamp_begin as usize)
+        {
+            if id != eot_token as usize {
+                *slot = true;
             }
         }
 
@@ -223,14 +246,14 @@ impl CandleWhisperEngine {
             backend_label,
             multilingual: paths.spec.multilingual,
             language: language.trim().to_ascii_lowercase(),
+            adaptive_window,
             sot_token,
             eot_token,
             transcribe_token,
             no_timestamps_token,
             start_of_prev_token,
             no_speech_tokens,
-            suppress_tokens,
-            timestamp_begin,
+            suppress_mask,
         })
     }
 
@@ -238,6 +261,7 @@ impl CandleWhisperEngine {
         let mut prefix = Vec::with_capacity(96);
 
         // Repo-aware vocabulary biasing via Whisper's <|startofprev|> conditioning window
+        // Keep prompt concise (<= 36 tokens) so smaller multilingual models (base/small) stay well-calibrated.
         if let (Some(prev_tok), Some(prompt)) = (self.start_of_prev_token, initial_prompt) {
             let trimmed = prompt.trim();
             if !trimmed.is_empty() {
@@ -245,7 +269,7 @@ impl CandleWhisperEngine {
                     let ids = enc.get_ids();
                     if !ids.is_empty() {
                         prefix.push(prev_tok);
-                        let cap = ids.len().min(80);
+                        let cap = ids.len().min(36);
                         prefix.extend_from_slice(&ids[..cap]);
                     }
                 }
@@ -279,7 +303,6 @@ impl CandleWhisperEngine {
 
         let max_target = self.model.config().max_target_positions;
         let max_new_tokens = (max_target.saturating_sub(prefix.len())).min(224);
-        let vocab_size = self.model.config().vocab_size;
 
         let mut tokens: Vec<u32> = prefix.to_vec();
         let mut generated: Vec<u32> = Vec::with_capacity(64);
@@ -295,32 +318,30 @@ impl CandleWhisperEngine {
             let last_hidden = hidden.i((..1, seq_len - 1..))?;
             let logits = self.model.decoder_final_linear(&last_hidden)?.i((0, 0))?;
 
-            // Check no-speech probability on the very first generated token
+            // Evaluate no-speech probability at the exact <|startoftranscript|> position
+            // (matching openai/whisper decoding.py), not after <|notimestamps|>.
             if step == 0 && !self.no_speech_tokens.is_empty() {
-                let probs = softmax(&logits, 0)?.to_vec1::<f32>()?;
-                let no_speech_prob: f32 = self
-                    .no_speech_tokens
-                    .iter()
-                    .filter_map(|&id| probs.get(id as usize).copied())
-                    .fold(0.0f32, f32::max);
-                if no_speech_prob > m::NO_SPEECH_THRESHOLD as f32 {
-                    return Ok(String::new());
+                if let Some(sot_pos) = prefix.iter().rposition(|&id| id == self.sot_token) {
+                    let sot_hidden = hidden.i((..1, sot_pos..sot_pos + 1))?;
+                    let sot_logits = self.model.decoder_final_linear(&sot_hidden)?.i((0, 0))?;
+                    let probs = softmax(&sot_logits, 0)?.to_vec1::<f32>()?;
+                    let no_speech_prob: f32 = self
+                        .no_speech_tokens
+                        .iter()
+                        .filter_map(|&id| probs.get(id as usize).copied())
+                        .fold(0.0f32, f32::max);
+                    if no_speech_prob > m::NO_SPEECH_THRESHOLD as f32 {
+                        return Ok(String::new());
+                    }
                 }
             }
 
             let mut logits_vec = logits.to_vec1::<f32>()?;
 
-            // Suppress non-text / special / timestamp tokens (keep EOT enabled!)
-            for &sup_id in &self.suppress_tokens {
-                if sup_id != self.eot_token {
-                    if let Some(slot) = logits_vec.get_mut(sup_id as usize) {
-                        *slot = f32::NEG_INFINITY;
-                    }
-                }
-            }
-            for id in (self.timestamp_begin as usize)..vocab_size.min(logits_vec.len()) {
-                if id != self.eot_token as usize {
-                    logits_vec[id] = f32::NEG_INFINITY;
+            // Apply precomputed suppression mask (special/non-text/timestamp tokens; EOT preserved)
+            for (slot, &suppressed) in logits_vec.iter_mut().zip(self.suppress_mask.iter()) {
+                if suppressed {
+                    *slot = f32::NEG_INFINITY;
                 }
             }
 
@@ -339,8 +360,8 @@ impl CandleWhisperEngine {
             tokens.push(next_token);
             generated.push(next_token);
 
-            // Guard against pathological short repetition loops on noisy silence
-            if has_repetition_loop(&generated) {
+            // Guard against both single-token and full-sentence Whisper hallucination loops
+            if detect_and_trim_repetition(&mut generated) {
                 break;
             }
         }
@@ -386,13 +407,20 @@ impl SttEngine for CandleWhisperEngine {
         let mut seek = 0usize;
 
         while seek < content_frames {
-            let segment_len = m::N_FRAMES.min(total_frames.saturating_sub(seek));
-            let segment = if segment_len == m::N_FRAMES {
-                mel_full.narrow(2, seek, m::N_FRAMES)?
+            let remaining = content_frames.saturating_sub(seek);
+            let window_frames = if self.adaptive_window && remaining < m::N_FRAMES - 400 {
+                compute_adaptive_window_frames(remaining)
             } else {
-                // Zero-pad tail to full 3000-frame Whisper encoder window
-                let partial = mel_full.narrow(2, seek, segment_len)?;
-                let pad_frames = m::N_FRAMES - segment_len;
+                m::N_FRAMES
+            };
+
+            let avail = total_frames.saturating_sub(seek);
+            let take = window_frames.min(avail);
+            let segment = if take == window_frames {
+                mel_full.narrow(2, seek, window_frames)?
+            } else {
+                let partial = mel_full.narrow(2, seek, take)?;
+                let pad_frames = window_frames - take;
                 let zeros = Tensor::zeros((1, n_mels, pad_frames), m::DTYPE, &self.device)?;
                 Tensor::cat(&[&partial, &zeros], 2)?
             };
@@ -401,7 +429,7 @@ impl SttEngine for CandleWhisperEngine {
             if !piece.is_empty() {
                 segments.push(piece);
             }
-            seek += m::N_FRAMES;
+            seek += window_frames;
         }
 
         Ok(TranscriptResult {
@@ -418,25 +446,43 @@ fn token_id(tokenizer: &Tokenizer, token: &str) -> Result<u32> {
         .ok_or_else(|| anyhow!("required Whisper special token '{token}' missing from tokenizer"))
 }
 
-fn has_repetition_loop(tokens: &[u32]) -> bool {
+/// Choose a trimmed Whisper mel frame count for short clips (at least 800 frames = 8s with
+/// >= 3s trailing silence padding, aligned to multiples of 200 frames, capped at 3000).
+pub fn compute_adaptive_window_frames(content_frames: usize) -> usize {
+    let padded = (content_frames + 300).max(800);
+    let aligned = padded.div_ceil(200) * 200;
+    aligned.min(m::N_FRAMES)
+}
+
+/// Detect repeating token loops (periods 1..=24, covering single-token stutters through
+/// repeated full sentences) and trim the duplicate tail so clean output is preserved.
+fn detect_and_trim_repetition(tokens: &mut Vec<u32>) -> bool {
     let n = tokens.len();
-    if n < 12 {
+    if n < 6 {
         return false;
     }
-    // Check identical last 6 tokens
-    if tokens[n - 6..].iter().all(|&t| t == tokens[n - 1]) {
-        return true;
+
+    // Period 1..=3: require 4 consecutive repeats to avoid false positives on valid code/prose
+    for period in 1..=3 {
+        let need = period * 4;
+        if n >= need {
+            let pat = &tokens[n - period..n];
+            if (1..4).all(|k| &tokens[n - (k + 1) * period..n - k * period] == pat) {
+                tokens.truncate(n - period * 3);
+                return true;
+            }
+        }
     }
-    // Check repeating 3-gram 4 times in a row
-    if n >= 12 {
-        let pat = &tokens[n - 3..n];
-        if &tokens[n - 6..n - 3] == pat
-            && &tokens[n - 9..n - 6] == pat
-            && &tokens[n - 12..n - 9] == pat
-        {
+
+    // Period 4..=24: 2 identical consecutive phrases (e.g. a repeated Whisper sentence)
+    for period in 4..=24 {
+        let need = period * 2;
+        if n >= need && tokens[n - period..n] == tokens[n - need..n - period] {
+            tokens.truncate(n - period);
             return true;
         }
     }
+
     false
 }
 
@@ -627,11 +673,25 @@ mod tests {
     }
 
     #[test]
-    fn detects_token_repetition_loops() {
-        assert!(!has_repetition_loop(&[1, 2, 3, 4, 5]));
-        assert!(has_repetition_loop(&[1, 2, 3, 4, 5, 6, 9, 9, 9, 9, 9, 9]));
-        assert!(has_repetition_loop(&[
-            10, 20, 30, 10, 20, 30, 10, 20, 30, 10, 20, 30
-        ]));
+    fn detects_and_trims_token_and_sentence_repetition_loops() {
+        let mut short = vec![1, 2, 3, 4, 5];
+        assert!(!detect_and_trim_repetition(&mut short));
+
+        let mut stutter = vec![1, 2, 9, 9, 9, 9];
+        assert!(detect_and_trim_repetition(&mut stutter));
+        assert_eq!(stutter, vec![1, 2, 9]);
+
+        let mut sentence = vec![10, 20, 30, 40, 50, 10, 20, 30, 40, 50];
+        assert!(detect_and_trim_repetition(&mut sentence));
+        assert_eq!(sentence, vec![10, 20, 30, 40, 50]);
+    }
+
+    #[test]
+    fn adaptive_window_frames_bounds_and_alignment() {
+        assert_eq!(compute_adaptive_window_frames(150), 800);
+        assert_eq!(compute_adaptive_window_frames(450), 800);
+        assert_eq!(compute_adaptive_window_frames(650), 1000);
+        assert_eq!(compute_adaptive_window_frames(2900), 3000);
+        assert_eq!(compute_adaptive_window_frames(5000), 3000);
     }
 }
