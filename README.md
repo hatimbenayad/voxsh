@@ -78,6 +78,21 @@ voxsh hook fish --key Ctrl+G | source
 
 > Prefer `Alt+V` or default `shell` mode? Pass `--key Alt+V --mode shell` to `voxsh hook`.
 
+### 5. Optional: Warm-Model Daemon for Zero-Reload Latency
+
+By default `voxsh listen` runs standalone with zero background processes. To eliminate model-load latency across repeated hotkey presses, run the pure-Rust loopback daemon (`127.0.0.1`, per-session random auth token):
+
+```bash
+# Keep your configured model (or a fast CPU model like tiny-en-q8) warm in RAM
+voxsh daemon --model tiny-en-q8
+
+# Inspect or stop from another terminal
+voxsh daemon --status
+voxsh daemon --stop
+```
+
+`voxsh listen` automatically detects the warm daemon when serving the requested model and falls back transparently to in-process inference otherwise. Pass `-v` / `--verbose` to `voxsh listen` to inspect inference timing on `stderr`.
+
 ---
 
 ## Modes & Key Features

@@ -23,7 +23,8 @@ voxsh <COMMAND>
 | Command | Arguments / Flags | Behavior |
 |---|---|---|
 | `voxsh init` | `[--model <name>]` `[--force]` `[--list]` | Downloads the selected local quantized STT model (GGUF or safetensors + `config.json` + `tokenizer.json`) into the OS data directory (`directories::ProjectDirs`) with an `indicatif` progress bar and SHA-256 verification. Default model: `large-v3-turbo-q4` (Whisper Large-v3-Turbo Q4_0 GGUF, ~441 MB). Neural Silero VAD v5 weights are embedded directly in the binary. |
-| `voxsh listen` | `[--mode agent\|shell]` `[--max-seconds <n>]` `[--no-context]` `[--model <name>]` `[--input-wav <path>]` | Captures 16 kHz mono `f32` audio via `cpal` + `rubato`, auto-stops on end-of-speech via Silero VAD (or manual stop on `Enter`/`Ctrl+C`), transcribes locally with repo-aware initial prompt biasing, runs post-processing & fuzzy token snapping, optionally translates to a shell one-liner (`shell` mode) with destructive-command guarding, and prints **only** the final text to `stdout`. `--input-wav` enables deterministic offline file transcription for testing. |
+| `voxsh listen` | `[--mode agent\|shell]` `[--max-seconds <n>]` `[--no-context]` `[--model <name>]` `[--input-wav <path>]` `[--verbose]` | Captures 16 kHz mono `f32` audio via `cpal` + `rubato`, auto-stops on end-of-speech via Silero VAD (or manual stop on `Enter`/`Ctrl+C`), transcribes locally (using the warm loopback daemon if running, or direct in-process inference), applies repo-aware prompt biasing and fuzzy token snapping, optionally translates to a guarded shell one-liner (`shell` mode), and prints **only** the final text to `stdout`. |
+| `voxsh daemon` | `[--model <name>]` `[--status]` `[--stop]` `[--idle-secs <n>]` | Optional pure-Rust loopback daemon (`127.0.0.1`, per-session random auth token) that keeps the Whisper model warm in memory so repeated hotkey presses eliminate disk-load latency. |
 | `voxsh hook` | `<powershell\|zsh\|bash\|fish>` `[--key <chord>]` `[--mode agent\|shell]` | Prints a copy-pasteable shell integration script that binds a non-conflicting hotkey (default: `Ctrl+G`, configurable e.g. `Alt+V`) to invoke `voxsh listen` and insert `stdout` directly into the live editable shell line buffer without executing it. |
 | `voxsh doctor` | — | Audits audio input devices (`cpal`), downloaded models and SHA-256 integrity, Silero VAD readiness, compute/GPU acceleration backend (CUDA / Metal / Accelerate / MKL / CPU + detected GPU hardware), optional local LLM endpoint reachability, and shell integration status. |
 | `voxsh config` | `[--init]` `[--path]` `[--reset]` | Prints the active TOML configuration, shows the config file path, or writes a documented default config file (`~/.config/voxsh/config.toml` or OS standard `ProjectDirs` config path). |
@@ -125,6 +126,7 @@ src/
 ├── cli.rs          # clap derive CLI definitions
 ├── config.rs       # TOML config schema, loading, defaults, ProjectDirs paths
 ├── audio.rs        # cpal mic capture, mono downmix, 16kHz resampling, Silero VAD, WAV loader
+├── daemon.rs       # Optional loopback warm-model daemon (127.0.0.1 + session token)
 ├── model.rs        # Model registry, streaming download with indicatif, SHA-256 verification
 ├── stt.rs          # SttEngine trait, Candle Whisper (GGUF & safetensors), Slaney mel filterbank
 ├── context.rs      # Sub-20ms repo scanner (git + manifests) + filler stripper + fuzzy token snapper
