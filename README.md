@@ -1,5 +1,9 @@
 # voxsh
 
+[![CI](https://github.com/hatimbenayad/voxsh/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/hatimbenayad/voxsh/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/hatimbenayad/voxsh?color=2563eb)](https://github.com/hatimbenayad/voxsh/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
 > **100% local, cross-platform voice-to-terminal CLI with repo-aware dictation and live shell-buffer injection.**
 
 `voxsh` lets developers press a hotkey in **PowerShell, Zsh, Bash, or Fish**, speak naturally, and inject clean, developer-jargon-aware text or shell commands straight into the active shell line buffer — with **zero cloud APIs**, **zero blind execution**, and **repo-aware context**.
@@ -17,7 +21,27 @@
 
 ## Quickstart
 
-### 1. Build & Install
+### 1. Install Prebuilt Binary (Fastest — No Rust Build Needed)
+
+**Windows (PowerShell x64):**
+```powershell
+irm https://github.com/hatimbenayad/voxsh/releases/latest/download/voxsh-v0.2.0-x86_64-pc-windows-msvc.zip -OutFile voxsh.zip
+Expand-Archive voxsh.zip -DestinationPath "C:\Users\hatim\AppData\Local\voxsh" -Force
+```
+
+**macOS (Apple Silicon):**
+```sh
+curl -fsSL https://github.com/hatimbenayad/voxsh/releases/latest/download/voxsh-v0.2.0-aarch64-apple-darwin.tar.gz | tar -xz
+sudo mv voxsh /usr/local/bin/voxsh
+```
+
+**Linux (x86_64):**
+```sh
+curl -fsSL https://github.com/hatimbenayad/voxsh/releases/latest/download/voxsh-v0.2.0-x86_64-unknown-linux-gnu.tar.gz | tar -xz
+sudo mv voxsh /usr/local/bin/voxsh
+```
+
+Or build from source:
 
 ```bash
 cargo install --path .
