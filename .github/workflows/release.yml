@@ -58,7 +58,11 @@ jobs:
           cp "target/${{ matrix.target }}/release/voxsh" "dist/${NAME}/"
           cp LICENSE README.md "dist/${NAME}/"
           tar -C dist -czf "${NAME}.tar.gz" "${NAME}"
-          shasum -a 256 "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256"
+          else
+            shasum -a 256 "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256"
+          fi
 
       - name: Package Windows archive
         if: matrix.archive == 'zip'
@@ -94,5 +98,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "${GITHUB_REF_NAME}" artifacts/* \
+            -R "${GITHUB_REPOSITORY}" \
             --title "voxsh ${GITHUB_REF_NAME}" \
             --generate-notes
