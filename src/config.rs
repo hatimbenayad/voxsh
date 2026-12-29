@@ -219,12 +219,8 @@ pub fn write_default_config(path: &Path, overwrite: bool) -> Result<bool> {
         return Ok(false);
     }
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).with_context(|| {
-            format!(
-                "failed to create config directory {}",
-                parent.display()
-            )
-        })?;
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create config directory {}", parent.display()))?;
     }
     let content = render_commented_default_toml();
     fs::write(path, content)

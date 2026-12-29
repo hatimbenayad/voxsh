@@ -194,7 +194,8 @@ pub fn capture_audio(
     let mut resampler = StreamingResampler::new(input_rate, TARGET_SAMPLE_RATE)?;
     let mut pending_16k: VecDeque<f32> = VecDeque::new();
     let pre_roll_samples = ((vad_cfg.pre_roll_ms as usize) * (TARGET_SAMPLE_RATE as usize)) / 1000;
-    let mut pre_roll: VecDeque<f32> = VecDeque::with_capacity(pre_roll_samples + SAMPLES_PER_WINDOW);
+    let mut pre_roll: VecDeque<f32> =
+        VecDeque::with_capacity(pre_roll_samples + SAMPLES_PER_WINDOW);
     let mut recorded: Vec<f32> = Vec::with_capacity((TARGET_SAMPLE_RATE as usize) * 8);
 
     let window_ms = (SAMPLES_PER_WINDOW as u64 * 1000) / (TARGET_SAMPLE_RATE as u64); // 32 ms

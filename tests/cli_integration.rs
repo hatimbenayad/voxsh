@@ -96,3 +96,17 @@ fn listen_fails_cleanly_with_empty_stdout_when_model_missing() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("voxsh init --model tiny-en-q4"));
 }
+
+#[test]
+fn daemon_status_reports_not_running_in_isolated_env() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = voxsh_bin()
+        .env("VOXSH_DATA_DIR", tmp.path())
+        .env("VOXSH_CONFIG", tmp.path().join("config.toml"))
+        .args(["daemon", "--status"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("not running"));
+}

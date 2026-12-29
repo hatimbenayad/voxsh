@@ -341,6 +341,11 @@ fn snap_single_token(
     }
 
     if let Some((matched, _)) = best {
+        if matched.contains('.') && !matched.contains('/') && !matched.contains('\\') {
+            if let Some(full_path) = find_by_basename(matched, ctx) {
+                return full_path.to_string();
+            }
+        }
         matched.to_string()
     } else {
         token.to_string()
@@ -435,12 +440,7 @@ fn is_code_extension(s: &str) -> bool {
 fn split_punct(token: &str) -> (&str, &str, &str) {
     let bytes = token.as_bytes();
     let mut start = 0;
-    while start < bytes.len()
-        && matches!(
-            bytes[start],
-            b'(' | b'[' | b'{' | b'"' | b'\'' | b'`'
-        )
-    {
+    while start < bytes.len() && matches!(bytes[start], b'(' | b'[' | b'{' | b'"' | b'\'' | b'`') {
         start += 1;
     }
     let mut end = bytes.len();

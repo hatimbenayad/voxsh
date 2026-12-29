@@ -40,9 +40,7 @@ impl ModelSpec {
     }
 
     pub fn total_approx_bytes(&self) -> u64 {
-        self.weights.approx_bytes
-            + self.config_file.approx_bytes
-            + self.tokenizer_file.approx_bytes
+        self.weights.approx_bytes + self.config_file.approx_bytes + self.tokenizer_file.approx_bytes
     }
 }
 
@@ -273,10 +271,7 @@ pub fn download_model(spec: &'static ModelSpec, force: bool) -> Result<LocalMode
             if let Some(expected) = file_spec.sha256 {
                 let actual = sha256_file(&target)?;
                 if actual.eq_ignore_ascii_case(expected) {
-                    eprintln!(
-                        "  [ok] {} (verified SHA-256)",
-                        file_spec.filename
-                    );
+                    eprintln!("  [ok] {} (verified SHA-256)", file_spec.filename);
                     continue;
                 }
                 eprintln!(
@@ -299,11 +294,7 @@ pub fn download_model(spec: &'static ModelSpec, force: bool) -> Result<LocalMode
     Ok(paths)
 }
 
-fn download_single_file(
-    agent: &ureq::Agent,
-    spec: &ModelFileSpec,
-    dest: &Path,
-) -> Result<()> {
+fn download_single_file(agent: &ureq::Agent, spec: &ModelFileSpec, dest: &Path) -> Result<()> {
     let tmp_path = dest.with_extension(format!(
         "{}.part",
         dest.extension().and_then(|e| e.to_str()).unwrap_or("bin")
@@ -482,9 +473,6 @@ mod tests {
         let got = sha256_file(&p).unwrap();
         // Known sha256("voxsh")
         assert_eq!(got.len(), 64);
-        assert_eq!(
-            got,
-            encode_hex(&Sha256::digest(b"voxsh"))
-        );
+        assert_eq!(got, encode_hex(&Sha256::digest(b"voxsh")));
     }
 }

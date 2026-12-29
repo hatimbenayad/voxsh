@@ -9,6 +9,7 @@ use voxsh::audio;
 use voxsh::cli::{Cli, Commands, ListenMode};
 use voxsh::config;
 use voxsh::context::{self, RepoContext};
+use voxsh::daemon;
 use voxsh::model;
 use voxsh::safety;
 use voxsh::shell;
@@ -44,6 +45,7 @@ fn run() -> Result<()> {
             model,
             device,
             input_wav,
+            verbose,
         } => {
             let effective_mode = mode.unwrap_or(cfg.shell.default_mode);
             let model_alias = model.as_deref().unwrap_or(&cfg.model.name);
@@ -61,7 +63,9 @@ fn run() -> Result<()> {
 
             // 1. Fast repo context scan (<20ms)
             let repo_ctx = if !no_context && cfg.context.enabled {
-                std::env::current_dir().ok().map(|cwd| RepoContext::scan(&cwd))
+                std::env::current_dir()
+                    .ok()
+                    .map(|cwd| RepoContext::scan(&cwd))
             } else {
                 None
             };
@@ -76,12 +80,8 @@ fn run() -> Result<()> {
                 let _ = io::stderr().flush();
                 audio::load_wav_mono_16k(&wav_path)?
             } else {
-                let capture = audio::capture_audio(
-                    &cfg.audio,
-                    &cfg.vad,
-                    device.as_deref(),
-                    max_seconds,
-                )?;
+                let capture =
+                    audio::capture_audio(&cfg.audio, &cfg.vad, device.as_deref(), max_seconds)?;
                 if capture.samples_16k.is_empty() {
                     clear_stderr_line();
                     eprintln!("[voxsh] no speech captured ({}).", capture.stop_reason);
@@ -90,7 +90,7 @@ fn run() -> Result<()> {
                 capture.samples_16k
             };
 
-            // 3. Local Whisper STT inference (100% offline)
+            // 3. Local Whisper STT inference (100% offline — prefer warm loopback daemon if active)
             eprint!(
                 "\r\x1b[2K[voxsh] transcribing {:.1}s locally ({})...",
                 samples_16k.len() as f32 / audio::TARGET_SAMPLE_RATE as f32,
@@ -98,10 +98,29 @@ fn run() -> Result<()> {
             );
             let _ = io::stderr().flush();
 
-            let mut engine =
-                CandleWhisperEngine::load(&model_paths, &cfg.model.language, cfg.model.threads)?;
-            let result = engine.transcribe(&samples_16k, initial_prompt.as_deref())?;
+            let result = if let Some(daemon_res) = daemon::try_transcribe_via_daemon(
+                spec.alias,
+                &samples_16k,
+                initial_prompt.as_deref(),
+            ) {
+                daemon_res
+            } else {
+                let mut engine = CandleWhisperEngine::load(
+                    &model_paths,
+                    &cfg.model.language,
+                    cfg.model.threads,
+                )?;
+                engine.transcribe(&samples_16k, initial_prompt.as_deref())?
+            };
             clear_stderr_line();
+
+            if verbose {
+                let scan_ms = repo_ctx.as_ref().map(|c| c.scan_ms).unwrap_or(0);
+                eprintln!(
+                    "[voxsh] stats: model={} | backend={} | inference={}ms | context_scan={}ms",
+                    spec.alias, result.backend, result.inference_ms, scan_ms
+                );
+            }
 
             if result.text.is_empty() {
                 eprintln!(
@@ -142,6 +161,37 @@ fn run() -> Result<()> {
             Ok(())
         }
 
+        Commands::Daemon {
+            model,
+            stop,
+            status,
+            idle_secs,
+        } => {
+            if status {
+                match daemon::check_daemon_status() {
+                    Some(st) => {
+                        println!(
+                            "running (pid={}, loopback=127.0.0.1:{}, model={}, backend={})",
+                            st.pid, st.port, st.model, st.backend
+                        );
+                    }
+                    None => {
+                        println!("not running");
+                    }
+                }
+                return Ok(());
+            }
+            if stop {
+                if daemon::stop_daemon()? {
+                    eprintln!("[voxsh daemon] stopped.");
+                } else {
+                    eprintln!("[voxsh daemon] not running.");
+                }
+                return Ok(());
+            }
+            daemon::run_daemon(&cfg, model.as_deref(), idle_secs)
+        }
+
         Commands::Hook { shell, key, mode } => {
             let chord = key.as_deref().unwrap_or(&cfg.shell.hotkey);
             let effective_mode = mode.unwrap_or(cfg.shell.default_mode);
@@ -170,7 +220,11 @@ fn run() -> Result<()> {
                 return Ok(());
             }
 
-            eprintln!("# Config path: {} ({})", cfg_path.display(), if cfg_exists { "loaded" } else { "defaults" });
+            eprintln!(
+                "# Config path: {} ({})",
+                cfg_path.display(),
+                if cfg_exists { "loaded" } else { "defaults" }
+            );
             let rendered = toml::to_string_pretty(&cfg)?;
             print!("{rendered}");
             Ok(())
@@ -271,7 +325,10 @@ fn run_doctor(cfg: &config::Config, cfg_path: &Path, cfg_exists: bool) -> Result
     println!("\n[4/5] Compute & GPU Acceleration");
     let compute = stt::diagnose_compute();
     println!("  Active backend   : {}", compute.active_backend);
-    println!("  Compiled features: {}", compute.compiled_features.join(", "));
+    println!(
+        "  Compiled features: {}",
+        compute.compiled_features.join(", ")
+    );
     println!("  CPU threads      : {}", compute.cpu_threads);
     if compute.detected_gpus.is_empty() {
         println!("  Detected GPUs    : none (CPU inference active)");
@@ -300,13 +357,21 @@ fn run_doctor(cfg: &config::Config, cfg_path: &Path, cfg_exists: bool) -> Result
 
     let hooks = detect_shell_hooks();
     if hooks.is_empty() {
-        println!(
-            "  Shell hooks      : none detected (run `voxsh hook powershell|zsh|bash|fish`)"
-        );
+        println!("  Shell hooks      : none detected (run `voxsh hook powershell|zsh|bash|fish`)");
     } else {
         for h in hooks {
             println!("  Shell hook       : [ok] found in {h}");
         }
+    }
+
+    match daemon::check_daemon_status() {
+        Some(st) => println!(
+            "  Warm daemon      : [ok] running (pid={}, model={}, 127.0.0.1:{})",
+            st.pid, st.model, st.port
+        ),
+        None => println!(
+            "  Warm daemon      : not running (optional: run `voxsh daemon` for zero-reload latency)"
+        ),
     }
 
     // Quick repo context smoke check
@@ -316,7 +381,12 @@ fn run_doctor(cfg: &config::Config, cfg_path: &Path, cfg_exists: bool) -> Result
             "\nRepo Context (cwd): branch={}, files={}, stack=[{}] ({} ms)",
             ctx.branch.as_deref().unwrap_or("none"),
             ctx.project_files.len(),
-            ctx.stack_keywords.iter().take(6).cloned().collect::<Vec<_>>().join(", "),
+            ctx.stack_keywords
+                .iter()
+                .take(6)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", "),
             ctx.scan_ms
         );
     }

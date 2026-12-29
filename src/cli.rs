@@ -60,6 +60,29 @@ pub enum Commands {
         /// Transcribe a local 16-bit PCM or 32-bit float WAV file instead of capturing from the microphone.
         #[arg(long, value_name = "PATH")]
         input_wav: Option<PathBuf>,
+
+        /// Print latency diagnostics (repo scan, inference backend, timing) to stderr.
+        #[arg(long, short)]
+        verbose: bool,
+    },
+
+    /// Run an optional local loopback daemon keeping the Whisper model warm in memory for sub-second dictation.
+    Daemon {
+        /// Model alias to keep resident in memory (defaults to config `model.name`).
+        #[arg(long, short)]
+        model: Option<String>,
+
+        /// Stop an already-running local voxsh daemon.
+        #[arg(long)]
+        stop: bool,
+
+        /// Print whether a local warm daemon is currently running.
+        #[arg(long)]
+        status: bool,
+
+        /// Automatically exit after this many idle seconds (default: stay running until Ctrl+C or `--stop`).
+        #[arg(long)]
+        idle_secs: Option<u64>,
     },
 
     /// Print a copy-pasteable shell integration script that binds a hotkey to live buffer injection.

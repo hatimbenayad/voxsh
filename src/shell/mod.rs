@@ -108,7 +108,14 @@ pub fn translate_to_shell_command(
 
     if let Some(ref endpoint) = config.llm.endpoint {
         if !endpoint.trim().is_empty() {
-            match query_local_llm(endpoint, &config.llm.model, config.llm.api_key.as_deref(), config.llm.timeout_secs, trimmed, ctx) {
+            match query_local_llm(
+                endpoint,
+                &config.llm.model,
+                config.llm.api_key.as_deref(),
+                config.llm.timeout_secs,
+                trimmed,
+                ctx,
+            ) {
                 Ok(cmd) if !cmd.is_empty() => {
                     return ShellTranslation {
                         command: cmd,
@@ -117,7 +124,9 @@ pub fn translate_to_shell_command(
                 }
                 Ok(_) => {}
                 Err(err) => {
-                    eprintln!("[voxsh] local LLM unavailable ({err}); using deterministic fallback");
+                    eprintln!(
+                        "[voxsh] local LLM unavailable ({err}); using deterministic fallback"
+                    );
                 }
             }
         }
@@ -166,9 +175,7 @@ fn query_local_llm(
     ctx: Option<&RepoContext>,
 ) -> anyhow::Result<String> {
     let os = std::env::consts::OS;
-    let repo_hint = ctx
-        .map(|c| c.build_initial_prompt(220))
-        .unwrap_or_default();
+    let repo_hint = ctx.map(|c| c.build_initial_prompt(220)).unwrap_or_default();
 
     let system_prompt = format!(
         "You translate developer voice requests into a single concise shell command for {os}. \
@@ -241,10 +248,7 @@ fn clean_llm_command(raw: &str) -> String {
 /// If the input already starts with a recognized CLI binary (e.g. `git`, `cargo`, `rm`),
 /// it is normalized cleanly rather than mangled.
 pub fn deterministic_nl_to_shell(input: &str) -> String {
-    let trimmed = input
-        .trim()
-        .trim_end_matches(['.', '!', '?'])
-        .trim();
+    let trimmed = input.trim().trim_end_matches(['.', '!', '?']).trim();
     if trimmed.is_empty() {
         return String::new();
     }
@@ -290,34 +294,65 @@ pub fn deterministic_nl_to_shell(input: &str) -> String {
         let slug = rest.trim().replace(' ', "-");
         return format!("git checkout -b {slug}");
     }
-    if let Some(rest) = strip_any_prefix(&normalized, &["switch to branch ", "checkout branch ", "switch to "]) {
+    if let Some(rest) = strip_any_prefix(
+        &normalized,
+        &["switch to branch ", "checkout branch ", "switch to "],
+    ) {
         return format!("git checkout {}", rest.trim());
     }
-    if let Some(rest) = strip_any_prefix(&normalized, &["commit with message ", "commit all with message ", "git commit message "]) {
+    if let Some(rest) = strip_any_prefix(
+        &normalized,
+        &[
+            "commit with message ",
+            "commit all with message ",
+            "git commit message ",
+        ],
+    ) {
         let escaped = rest.trim().replace('"', "\\\"");
         return format!("git commit -m \"{escaped}\"");
     }
-    if matches!(lower.as_str(), "stage everything" | "stage all" | "stage all changes" | "add all changes") {
+    if matches!(
+        lower.as_str(),
+        "stage everything" | "stage all" | "stage all changes" | "add all changes"
+    ) {
         return "git add -A".into();
     }
-    if matches!(lower.as_str(), "force push" | "force push current branch" | "git force push") {
+    if matches!(
+        lower.as_str(),
+        "force push" | "force push current branch" | "git force push"
+    ) {
         return "git push --force".into();
     }
-    if matches!(lower.as_str(), "push changes" | "push to origin" | "push current branch") {
+    if matches!(
+        lower.as_str(),
+        "push changes" | "push to origin" | "push current branch"
+    ) {
         return "git push".into();
     }
-    if matches!(lower.as_str(), "pull latest" | "pull changes" | "pull from origin") {
+    if matches!(
+        lower.as_str(),
+        "pull latest" | "pull changes" | "pull from origin"
+    ) {
         return "git pull".into();
     }
-    if matches!(lower.as_str(), "hard reset" | "reset hard" | "discard all changes") {
+    if matches!(
+        lower.as_str(),
+        "hard reset" | "reset hard" | "discard all changes"
+    ) {
         return "git reset --hard".into();
     }
 
     // Cargo / Rust patterns
-    if matches!(lower.as_str(), "run tests" | "run cargo tests" | "run all tests" | "test everything") {
+    if matches!(
+        lower.as_str(),
+        "run tests" | "run cargo tests" | "run all tests" | "test everything"
+    ) {
         return "cargo test".into();
     }
-    if matches!(lower.as_str(), "build release" | "release build" | "compile release") {
+    if matches!(
+        lower.as_str(),
+        "build release" | "release build" | "compile release"
+    ) {
         return "cargo build --release".into();
     }
     if matches!(lower.as_str(), "build project" | "build" | "compile") {
@@ -331,14 +366,26 @@ pub fn deterministic_nl_to_shell(input: &str) -> String {
     }
 
     // Search & Filesystem patterns
-    if let Some(rest) = strip_any_prefix(&normalized, &["search for ", "grep for ", "find occurrences of "]) {
+    if let Some(rest) = strip_any_prefix(
+        &normalized,
+        &["search for ", "grep for ", "find occurrences of "],
+    ) {
         let escaped = rest.trim().replace('"', "\\\"");
         return format!("rg \"{escaped}\"");
     }
     if let Some(rest) = strip_any_prefix(&normalized, &["find files named ", "find file "]) {
         return format!("find . -name \"*{}*\"", rest.trim());
     }
-    if let Some(rest) = strip_any_prefix(&normalized, &["force delete ", "force remove ", "recursively delete "]) {
+    if let Some(rest) = strip_any_prefix(
+        &normalized,
+        &[
+            "force delete ",
+            "force-delete ",
+            "force remove ",
+            "force-remove ",
+            "recursively delete ",
+        ],
+    ) {
         return format!("rm -rf {}", rest.trim());
     }
     if let Some(rest) = strip_any_prefix(&normalized, &["delete file ", "remove file "]) {
@@ -347,12 +394,18 @@ pub fn deterministic_nl_to_shell(input: &str) -> String {
     if let Some(rest) = strip_any_prefix(&normalized, &["create directory ", "make directory "]) {
         return format!("mkdir -p {}", rest.trim());
     }
-    if matches!(lower.as_str(), "list files" | "list all files" | "show files") {
+    if matches!(
+        lower.as_str(),
+        "list files" | "list all files" | "show files"
+    ) {
         return "ls -la".into();
     }
 
     // Docker / Python / JS quick patterns
-    if matches!(lower.as_str(), "list docker containers" | "show running containers") {
+    if matches!(
+        lower.as_str(),
+        "list docker containers" | "show running containers"
+    ) {
         return "docker ps".into();
     }
     if matches!(lower.as_str(), "run pytest" | "run python tests") {
@@ -369,9 +422,8 @@ fn normalize_spoken_flags(input: &str) -> String {
     let dd = DOUBLE_DASH_RE.get_or_init(|| {
         Regex::new(r"(?i)\b(?:dash\s+dash|double\s+dash)\s+([a-z0-9-]+)\b").unwrap()
     });
-    let sd = SINGLE_DASH_RE.get_or_init(|| {
-        Regex::new(r"(?i)\b(?:dash|minus)\s+([a-z]{1,3})\b").unwrap()
-    });
+    let sd = SINGLE_DASH_RE
+        .get_or_init(|| Regex::new(r"(?i)\b(?:dash|minus)\s+([a-z]{1,3})\b").unwrap());
 
     let step1 = dd.replace_all(input, "--$1");
     let step2 = sd.replace_all(&step1, "-$1");
@@ -473,10 +525,7 @@ mod tests {
             deterministic_nl_to_shell("commit with message fix audio capture"),
             "git commit -m \"fix audio capture\""
         );
-        assert_eq!(
-            deterministic_nl_to_shell("run tests"),
-            "cargo test"
-        );
+        assert_eq!(deterministic_nl_to_shell("run tests"), "cargo test");
         assert_eq!(
             deterministic_nl_to_shell("force delete target"),
             "rm -rf target"

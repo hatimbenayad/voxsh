@@ -2,7 +2,9 @@ use crate::model::{LocalModelPaths, ModelFormat};
 use anyhow::{anyhow, bail, Context, Result};
 use candle_core::{Device, IndexOp, Tensor};
 use candle_nn::ops::softmax;
-use candle_transformers::models::whisper::{self as m, audio as whisper_audio, Config as WhisperConfig};
+use candle_transformers::models::whisper::{
+    self as m, audio as whisper_audio, Config as WhisperConfig,
+};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -268,11 +270,7 @@ impl CandleWhisperEngine {
         prefix
     }
 
-    fn decode_chunk(
-        &mut self,
-        mel_segment: &Tensor,
-        prefix: &[u32],
-    ) -> Result<String> {
+    fn decode_chunk(&mut self, mel_segment: &Tensor, prefix: &[u32]) -> Result<String> {
         self.model.reset_kv_cache();
         let audio_features = self
             .model
@@ -295,10 +293,7 @@ impl CandleWhisperEngine {
                 .context("Whisper text decoder forward pass failed")?;
 
             let last_hidden = hidden.i((..1, seq_len - 1..))?;
-            let logits = self
-                .model
-                .decoder_final_linear(&last_hidden)?
-                .i((0, 0))?;
+            let logits = self.model.decoder_final_linear(&last_hidden)?.i((0, 0))?;
 
             // Check no-speech probability on the very first generated token
             if step == 0 && !self.no_speech_tokens.is_empty() {
@@ -635,6 +630,8 @@ mod tests {
     fn detects_token_repetition_loops() {
         assert!(!has_repetition_loop(&[1, 2, 3, 4, 5]));
         assert!(has_repetition_loop(&[1, 2, 3, 4, 5, 6, 9, 9, 9, 9, 9, 9]));
-        assert!(has_repetition_loop(&[10, 20, 30, 10, 20, 30, 10, 20, 30, 10, 20, 30]));
+        assert!(has_repetition_loop(&[
+            10, 20, 30, 10, 20, 30, 10, 20, 30, 10, 20, 30
+        ]));
     }
 }
