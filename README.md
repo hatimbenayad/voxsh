@@ -6,6 +6,8 @@
 
 > **100% local, cross-platform voice-to-terminal CLI with repo-aware dictation and live shell-buffer injection.**
 
+![voxsh local Whisper voice-to-terminal prompt buffer injection](docs/demo.png)
+
 `voxsh` lets developers press a hotkey in **PowerShell, Zsh, Bash, or Fish**, speak naturally, and inject clean, developer-jargon-aware text or shell commands straight into the active shell line buffer — with **zero cloud APIs**, **zero blind execution**, and **repo-aware context**.
 
 ---
